@@ -24,16 +24,66 @@ PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
 PRICE_PER_CHECK = Decimal("6.00")
 REG_PATTERN = re.compile(r"^[0-9]{2}[A-Z]{4}[0-9]{4}[A-Z]{2}[0-9]{3}$")
 
+# Reliability settings (Part 4)
+ATTEMPT_TIMEOUT_SECONDS = 3.5
+TOTAL_BUDGET_SECONDS = 11.0
+MAX_RETRIES = 2  # up to 3 attempts total on retryable 5xx / connect errors
+RETRY_BACKOFF_BASE = 0.25  # seconds (0.25s, 0.5s)
+
+# Circuit breaker settings (Part 4 bonus)
+CB_FAILURE_THRESHOLD = 3
+CB_RECOVERY_SECONDS = 15.0
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("wrapper")
 
 app = FastAPI(title="Business verification wrapper API v1")
-http = httpx.Client()
+http = httpx.Client(timeout=ATTEMPT_TIMEOUT_SECONDS)
 
 _state_lock = threading.Lock()
 BILLING_LEDGER: dict[str, list[dict[str, Any]]] = {}
 SUBMISSION_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 IN_FLIGHT: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+class CircuitBreaker:
+    """Minimal 3-state circuit breaker (closed -> open -> half-open)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.consecutive_failures = 0
+        self.opened_until = 0.0
+        self.probe_in_flight = False
+
+    def allow_request(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self.opened_until == 0.0:
+                return True
+            if now < self.opened_until:
+                return False
+            # Cooldown elapsed: allow a single half-open probe.
+            if self.probe_in_flight:
+                return False
+            self.probe_in_flight = True
+            return True
+
+    def record_success(self) -> None:
+        with self._lock:
+            self.consecutive_failures = 0
+            self.opened_until = 0.0
+            self.probe_in_flight = False
+
+    def record_failure(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self.probe_in_flight = False
+            self.consecutive_failures += 1
+            if self.consecutive_failures >= CB_FAILURE_THRESHOLD or self.opened_until > 0.0:
+                self.opened_until = now + CB_RECOVERY_SECONDS
+
+
+circuit_breaker = CircuitBreaker()
 
 
 def mask_registration_number(reg_no: str) -> str:
@@ -91,60 +141,120 @@ def _record_charge(org_id: str, submission_id: str | None, error_code: str | Non
     )
 
 
-def _call_provider(reg_no: str, call_id: str) -> tuple[str | None, str, dict[str, Any] | None]:
-    """Call the upstream registry provider and map the result to (error_code, message, data)."""
+def _single_provider_attempt(
+    reg_no: str, call_id: str, timeout: float
+) -> tuple[str | None, str, dict[str, Any] | None, bool, bool]:
+    """Execute one provider HTTP call.
+
+    Returns: (error_code, message, data, retryable, counts_as_outage)
+    """
     started = time.monotonic()
     try:
         resp = http.post(
             f"{PROVIDER_URL}/api/v3/entity/fetch",
             json={"brn": reg_no},
             headers={"X-Call-Id": call_id},
+            timeout=timeout,
         )
     except httpx.TimeoutException:
         log.warning("provider_timeout elapsed_ms=%d", int((time.monotonic() - started) * 1000))
-        return "REGISTRY_TIMEOUT", "The registry provider did not answer in time.", None
+        # Do NOT retry timeouts: provider docs state timed-out keys are not stored,
+        # so retrying could cause double provider billing.
+        return "REGISTRY_TIMEOUT", "The registry provider did not answer in time.", None, False, True
     except httpx.HTTPError as exc:
         log.warning("provider_http_error type=%s elapsed_ms=%d", type(exc).__name__, int((time.monotonic() - started) * 1000))
-        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None, True, True
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     log.info("provider_reply http=%d elapsed_ms=%d", resp.status_code, elapsed_ms)
 
     if resp.status_code == 429:
-        return "REGISTRY_THROTTLED", "The registry provider throttled the request. Please retry later.", None
-    if resp.status_code >= 500 or resp.status_code != 200:
-        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+        # Never retry throttled responses: provider bills every E388 response.
+        return "REGISTRY_THROTTLED", "The registry provider throttled the request. Please retry later.", None, False, False
+    if resp.status_code >= 500:
+        # Safe to retry 5xx with the same X-Call-Id (provider did not bill or complete).
+        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None, True, True
+    if resp.status_code != 200:
+        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None, False, False
 
     try:
         body = resp.json()
     except ValueError:
         log.warning("provider_invalid_json http=%d elapsed_ms=%d", resp.status_code, elapsed_ms)
-        return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None
+        # Do NOT retry malformed 200: provider may have already counted it as DONE/billed.
+        return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None, False, False
 
     if not isinstance(body, dict):
-        return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None
+        return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None, False, False
 
     state = body.get("state")
     if state == "FAILED":
         code = body.get("code")
         if code == "E117":
-            return "MALFORMED_REQUEST", "Registration number was rejected by the registry.", None
+            return "MALFORMED_REQUEST", "Registration number was rejected by the registry.", None, False, False
         if code == "E388":
-            return "REGISTRY_THROTTLED", "The registry provider throttled the request. Please retry later.", None
-        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+            return "REGISTRY_THROTTLED", "The registry provider throttled the request. Please retry later.", None, False, False
+        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None, False, False
 
     if state == "DONE":
         if "entity" not in body:
-            return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None
+            return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None, False, False
         entity = body["entity"]
         if entity is None:
-            return "NO_MATCH", "No company matches this registration number.", None
+            return "NO_MATCH", "No company matches this registration number.", None, False, False
         parsed = parse_entity(entity, reg_no)
         if parsed is None:
-            return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None
-        return None, "Company found.", parsed
+            return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None, False, False
+        return None, "Company found.", parsed, False, False
 
-    return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None
+    return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None, False, False
+
+
+def _call_provider(reg_no: str, call_id: str) -> tuple[str | None, str, dict[str, Any] | None]:
+    """Call the upstream provider with circuit breaker, per-attempt timeout, total budget, and safe retries."""
+    if not circuit_breaker.allow_request():
+        log.warning("circuit_open failing_fast=True")
+        return "REGISTRY_DOWN", "The registry provider is temporarily unavailable. Please retry later.", None
+
+    deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
+    last_error: tuple[str | None, str, dict[str, Any] | None] = (
+        "REGISTRY_FAILURE",
+        "The registry lookup could not be completed.",
+        None,
+    )
+    outage_failure = False
+
+    for attempt in range(MAX_RETRIES + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            circuit_breaker.record_failure()
+            return "REGISTRY_TIMEOUT", "The registry provider did not answer in time.", None
+
+        attempt_timeout = min(ATTEMPT_TIMEOUT_SECONDS, remaining)
+        error_code, message, data, retryable, counts_as_outage = _single_provider_attempt(
+            reg_no, call_id, attempt_timeout
+        )
+        last_error = (error_code, message, data)
+        outage_failure = counts_as_outage
+
+        if not retryable:
+            if counts_as_outage:
+                circuit_breaker.record_failure()
+            else:
+                circuit_breaker.record_success()
+            return error_code, message, data
+
+        if attempt < MAX_RETRIES:
+            backoff = RETRY_BACKOFF_BASE * (2 ** attempt)
+            remaining_after = deadline - time.monotonic()
+            if remaining_after <= backoff:
+                circuit_breaker.record_failure()
+                return "REGISTRY_TIMEOUT", "The registry provider did not answer in time.", None
+            time.sleep(backoff)
+
+    if outage_failure:
+        circuit_breaker.record_failure()
+    return last_error
 
 
 @app.exception_handler(RequestValidationError)

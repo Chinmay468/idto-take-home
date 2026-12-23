@@ -298,7 +298,7 @@ def test_inflight_submission_id_retries_fresh_if_first_errors(wrapper, provider,
         if calls == 1:
             entered.set()
             release.wait(timeout=5)
-            provider.post("/_mode/outage")
+            provider.post("/_mode/malformed")
             resp = orig_post(*args, **kwargs)
             provider.post("/_mode/normal")
             return resp
