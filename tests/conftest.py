@@ -22,6 +22,10 @@ def service(provider, monkeypatch):
     monkeypatch.setattr(service_app, "http", provider)
     monkeypatch.setattr(service_app, "PROVIDER_URL", "http://provider")
     service_app.LEDGER.clear()
+    if hasattr(service_app, "SUBMISSION_CACHE"):
+        service_app.SUBMISSION_CACHE.clear()
+    if hasattr(service_app, "IN_FLIGHT"):
+        service_app.IN_FLIGHT.clear()
     return TestClient(service_app.app, raise_server_exceptions=False)
 
 
